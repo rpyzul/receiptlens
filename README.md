@@ -2,7 +2,7 @@
 
 Turn receipt photos or raw receipt text into structured, categorized expense records.
 
-**Live Demo:** Pending Vercel deployment (link will be added once live).
+**Live Demo:** https://receiptlens-seven.vercel.app
 
 ---
 

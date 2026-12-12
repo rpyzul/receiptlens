@@ -6,7 +6,9 @@ import '@fontsource/ibm-plex-sans/600.css';
 import '@fontsource/ibm-plex-sans/700.css';
 import '@fontsource/ibm-plex-mono/400.css';
 import '@fontsource/ibm-plex-mono/500.css';
+import { Analytics } from '@vercel/analytics/next';
 import type { Metadata } from 'next';
+import { ErrorMonitor } from '@/components/ErrorMonitor';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -27,7 +29,11 @@ export default function RootLayout({
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body>{children}</body>
+      <body>
+        <ErrorMonitor />
+        {children}
+        {process.env.VERCEL === '1' ? <Analytics /> : null}
+      </body>
     </html>
   );
 }

@@ -9,6 +9,7 @@ import type {
   ExpenseRecord,
 } from '@/lib/receipt-constants';
 import { createBrowserSupabaseClient } from '@/lib/supabase/browser';
+import { trackProductEvent } from '@/lib/telemetry-client';
 
 interface HealthInfo {
   status: string;
@@ -208,6 +209,7 @@ export function ReceiptWorkspace() {
 
   async function handleSaveDraft(submitted: ReceiptDraft) {
     if (authEnabled && !userEmail) {
+      trackProductEvent('auth_gate_triggered', { action: 'save_draft' });
       setSaveError(
         'Sign in on the right to save this receipt to your private ledger. Your extracted draft is preserved.',
       );
@@ -245,6 +247,7 @@ export function ReceiptWorkspace() {
 
       if (res.status === 401) {
         setUserEmail(null);
+        trackProductEvent('auth_gate_triggered', { action: 'save_draft' });
         setSaveError(
           'Sign in on the right to save this receipt to your private ledger. Your extracted draft is preserved.',
         );
@@ -259,6 +262,11 @@ export function ReceiptWorkspace() {
         return;
       }
 
+      trackProductEvent('expense_saved', {
+        mode: isEdit ? 'update' : 'create',
+        source: submitted.source,
+        category: submitted.category,
+      });
       setDraft(null);
       setStatusMessage(
         isEdit ? 'Expense updated in ledger.' : 'Expense saved to ledger.',
@@ -291,6 +299,7 @@ export function ReceiptWorkspace() {
         setDraft(null);
       }
 
+      trackProductEvent('expense_deleted');
       setStatusMessage('Expense deleted from ledger.');
       await loadExpenses();
     } catch {

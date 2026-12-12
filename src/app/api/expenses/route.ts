@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { summarizeByCategory } from '@/lib/expenses-store';
+import { logServerEvent } from '@/lib/logger';
 import { CreateExpenseSchema } from '@/lib/receipt-schema';
 import { resolveExpenseStoreForRequest } from '@/lib/request-expense-store';
 
@@ -17,6 +18,11 @@ export async function GET(): Promise<NextResponse> {
     const { summary, grandTotal } = summarizeByCategory(expenses);
     return NextResponse.json({ expenses, summary, grandTotal }, { status: 200 });
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses',
+      status: 500,
+      code: 'STORE_READ_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to load expenses.', code: 'STORE_READ_ERROR' },
       { status: 500 },
@@ -35,6 +41,11 @@ export async function POST(request: Request): Promise<NextResponse> {
       );
     }
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses',
+      status: 500,
+      code: 'AUTH_CHECK_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
       { status: 500 },
@@ -67,6 +78,11 @@ export async function POST(request: Request): Promise<NextResponse> {
     const expense = await resolved.store.create(parsed.data);
     return NextResponse.json({ expense }, { status: 201 });
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses',
+      status: 500,
+      code: 'STORE_WRITE_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to save expense.', code: 'STORE_WRITE_ERROR' },
       { status: 500 },

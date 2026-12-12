@@ -10,35 +10,40 @@ Turn receipt photos or raw receipt text into structured, categorized expense rec
 
 Freelancers and small business owners spend unnecessary time copying merchant names, dates, line items, and totals from paper receipts into spreadsheets.
 
-To optimize **Time-to-Value** for first-time visitors and reviewers:
-- **Zero sign-up friction in MVP:** Visitors can test live extraction in under 30 seconds using a receipt photo, pasted text, or the one-click **Try Sample Receipt** button (user accounts are intentionally scheduled for Stage 3).
-- **Output guardrail:** Gemini responses use `responseSchema` on the server and pass strict Zod validation before reaching the UI or database.
-- **Resilient fallback:** When API quota is unavailable or offline testing is preferred, users can switch to Local Demo Mode.
+To balance **Time-to-Value**, **AI unit economics**, and **multi-user data privacy**:
+- **Hybrid Try-First UX:** First-time visitors can paste text, upload a receipt photo, or click **Try Sample Receipt** and run extraction immediately before signing in. Saving or viewing persisted records opens an email Auth gate backed by Supabase SSR sessions and PostgreSQL Row Level Security (RLS), preserving the active draft across login.
+- **Auto Model Routing + Fallback:** Text receipts route by default to `gemini-3.5-flash-lite` for fast low-cost parsing, while image receipts and long inputs route to `gemini-3.5-flash` with automatic one-retry fallback to `flash-lite` on transient failures (`404`, `429`, `503`), plus offline Local Demo Mode.
+- **Strict JSON & Eval Guardrails:** Every Gemini response enforces `responseSchema` and passes strict Zod validation (`ExtractedReceiptSchema`), benchmarked via a Golden Prompt Eval Suite (`npm run eval:ai`).
+
+See [`docs/PRODUCT_DECISION_NOTE.md`](./docs/PRODUCT_DECISION_NOTE.md) for trade-offs, measured benchmarks, and rationale.
 
 ---
 
 ## Key Features
 
-- **Multimodal receipt extraction:** Supports JPG, PNG, and WebP photos (up to 4 MB) or pasted receipt text via server-side Gemini (`gemini-3.5-flash-lite`).
-- **Structured review slip:** Edit extracted merchant, date, currency, category, line items, and grand total, or inspect the validated JSON payload before saving.
-- **Cloud expense ledger (CRUD):** Create, read, update, filter by category, and delete expense records in Supabase PostgreSQL (`GET`, `POST`, `PATCH`, `DELETE` `/api/expenses`), with automatic local JSON fallback (`data/expenses.json`) via the Repository Pattern.
-- **Security and cost guardrails:** API keys stay server-side only, Postgres Row Level Security (RLS) blocks direct public table access, and `/api/analyze` enforces sliding-window rate limiting (`429 Retry-After`).
-- **Warm Paper Ledger UI:** Light and dark modes, keyboard navigation, explicit empty/loading/error states, and responsive mobile, tablet, and desktop layouts.
+- **Multimodal Receipt Extraction (`auto`, `fast`, `accurate`):** Supports JPG, PNG, and WebP photos (up to 4 MB) or pasted receipt text via server-side Gemini AI, displaying live telemetry (`Model`, `Tokens`, `Est. cost`, `Latency`) per extraction.
+- **Structured Review Slip:** Edit merchant, date, currency, category, line items, and grand total before saving.
+- **Authenticated Cloud Expense Ledger (CRUD):** Supabase Email Auth + per-user PostgreSQL RLS (`supabase/002_auth_rls.sql`) protects `/api/expenses` (`GET`, `POST`, `PATCH`, `DELETE`), with automatic local JSON fallback (`data/expenses.json`) via the Repository Pattern when cloud env vars are omitted.
+- **Tiered Rate Limiting:** `/api/analyze` enforces sliding-window limits (`10 req/min` per guest IP vs `25 req/min` per authenticated user) with `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `429 Retry-After` headers.
+- **Privacy-First Telemetry & Error Boundaries:** `POST /api/telemetry`, structured server logs with automatic secret/PII scrubbing (`sanitizeLogProps`), client React Error Boundaries (`src/app/error.tsx`, `src/app/global-error.tsx`), global window error capture, and conditional Vercel Web Analytics (`VERCEL=1`).
+- **Warm Paper Ledger UI:** Self-hosted `@fontsource` typography, Light and Dark modes, keyboard accessibility, and responsive mobile/desktop layouts.
 
 ---
 
 ## Architecture
 
 ```text
-Browser (Next.js / React)
-   │  POST /api/analyze (image or text JSON)
-   │  GET, POST, PATCH, DELETE /api/expenses
+Browser (Next.js / React + Error Boundaries)
+   │  POST /api/analyze (auto | fast | accurate | demo)
+   │  GET, POST, PATCH, DELETE /api/expenses (authenticated via SSR cookie)
+   │  POST /api/telemetry (sanitized funnel & client error events)
    ▼
 Next.js API Routes (Backend)
-   ├── Reads GEMINI_API_KEY, SUPABASE_URL, SUPABASE_SECRET_KEY from server env
-   ├── Enforces Zod input/output validation + per-client rate limiting
-   ├── Calls Gemini API (responseSchema -> Structured JSON)
-   └── Persists records via ExpenseRepository (Supabase PostgreSQL / local JSON)
+   ├── Reads server env secrets (GEMINI_API_KEY, SUPABASE_URL, SUPABASE_SECRET_KEY)
+   ├── Enforces tiered rate limits & Zod request/response schemas
+   ├── Routes Gemini model tiers + extracts usageMetadata token/cost telemetry
+   ├── Emits structured JSON logs with PII & secret key scrubbing
+   └── Persists expenses via Repository Pattern (Supabase RLS / local JSON)
 ```
 
 ---
@@ -46,10 +51,10 @@ Next.js API Routes (Backend)
 ## Tech Stack
 
 - **Framework:** Next.js 15 (App Router), React 19, TypeScript
-- **Styling:** Tailwind CSS v4 (Warm Paper Ledger design tokens in `DESIGN.md`)
+- **Styling & Fonts:** Tailwind CSS v4 (Warm Paper Ledger design tokens in `DESIGN.md`), self-hosted `@fontsource`
 - **AI & Validation:** `@google/genai`, Zod
-- **Database:** Supabase (PostgreSQL) via `@supabase/supabase-js`
-- **Testing:** Vitest
+- **Auth & Database:** Supabase Auth (`@supabase/ssr`) and PostgreSQL (`@supabase/supabase-js`)
+- **Observability & Testing:** `@vercel/analytics`, structured JSON telemetry, Vitest
 
 ---
 
@@ -63,11 +68,12 @@ Next.js API Routes (Backend)
    ```bash
    cp .env.example .env.local
    ```
-   Required variables for full cloud mode:
-   - `GEMINI_API_KEY` (from Google AI Studio)
-   - `SUPABASE_URL` (your Supabase Project URL)
-   - `SUPABASE_SECRET_KEY` (your Supabase Secret / `service_role` key)
-3. Run the SQL schema in [`supabase/schema.sql`](./supabase/schema.sql) inside the Supabase SQL Editor.
+   Variables documented in `.env.example`:
+   - `GEMINI_API_KEY` (Google AI Studio key)
+   - `GEMINI_FAST_MODEL` / `GEMINI_ACCURATE_MODEL` (optional overrides; defaults to `gemini-3.5-flash-lite` and `gemini-3.5-flash`)
+   - `SUPABASE_URL`, `SUPABASE_SECRET_KEY`
+   - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+3. Run the SQL migrations in [`supabase/schema.sql`](./supabase/schema.sql) and [`supabase/002_auth_rls.sql`](./supabase/002_auth_rls.sql) inside the Supabase SQL Editor.
 4. Start the local development server:
    ```bash
    npm run dev
@@ -79,14 +85,17 @@ Next.js API Routes (Backend)
 ## Verification Commands
 
 - `npm run typecheck` - Run strict TypeScript checks (`tsc --noEmit`)
-- `npm test` - Run Vitest unit and API route tests
-- `npm run test:ai` - Run a live Gemini API extraction check
+- `npm test` - Run Vitest unit, schema, logging, and API route tests
+- `npm run test:ai` - Run a single live Gemini API extraction check
+- `npm run eval:ai` - Run the 5-case Golden Prompt Eval Suite (accuracy, latency, tokens, cost)
 - `npm run test:db` - Run a live Supabase PostgreSQL CRUD round-trip check
+- `npm run test:rls` - Verify multi-user Supabase RLS isolation across 2 test accounts
 
 ---
 
 ## Project Docs
 
-- [`MINI-SPEC.md`](./MINI-SPEC.md) - Product scope, user flow, and success metrics
+- [`docs/PRODUCT_DECISION_NOTE.md`](./docs/PRODUCT_DECISION_NOTE.md) - Architecture decisions, trade-offs, and eval metrics
+- [`MINI-SPEC.md`](./MINI-SPEC.md) - Original MVP product scope, user flow, and success metrics
 - [`DESIGN.md`](./DESIGN.md) - Color contrast ratios, typography, and layout rationale
-- [`supabase/schema.sql`](./supabase/schema.sql) - PostgreSQL table and RLS setup
+- [`supabase/schema.sql`](./supabase/schema.sql) & [`supabase/002_auth_rls.sql`](./supabase/002_auth_rls.sql) - PostgreSQL table and RLS policies

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { logServerEvent } from '@/lib/logger';
 import { UpdateExpenseSchema } from '@/lib/receipt-schema';
 import { resolveExpenseStoreForRequest } from '@/lib/request-expense-store';
 
@@ -20,6 +21,11 @@ export async function PATCH(
       );
     }
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses/[id]',
+      status: 500,
+      code: 'AUTH_CHECK_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
       { status: 500 },
@@ -61,6 +67,11 @@ export async function PATCH(
 
     return NextResponse.json({ expense }, { status: 200 });
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses/[id]',
+      status: 500,
+      code: 'STORE_WRITE_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to update expense.', code: 'STORE_WRITE_ERROR' },
       { status: 500 },
@@ -82,6 +93,11 @@ export async function DELETE(
       );
     }
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses/[id]',
+      status: 500,
+      code: 'AUTH_CHECK_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
       { status: 500 },
@@ -101,6 +117,11 @@ export async function DELETE(
 
     return NextResponse.json({ deleted: true, id }, { status: 200 });
   } catch {
+    logServerEvent('error', 'expenses_api_error', {
+      route: '/api/expenses/[id]',
+      status: 500,
+      code: 'STORE_WRITE_ERROR',
+    });
     return NextResponse.json(
       { error: 'Failed to delete expense.', code: 'STORE_WRITE_ERROR' },
       { status: 500 },

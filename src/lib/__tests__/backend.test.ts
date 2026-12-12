@@ -4,6 +4,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyzePost } from '@/app/api/analyze/route';
 import { GET as expensesGet } from '@/app/api/expenses/route';
+import { POST as telemetryPost } from '@/app/api/telemetry/route';
+import {
+  formatStructuredLog,
+  sanitizeLogProps,
+} from '@/lib/logger';
+import { TelemetryPayloadSchema } from '@/lib/telemetry-schema';
 import {
   estimateGeminiCostUsd,
   evaluateReceiptPrediction,
@@ -343,5 +349,138 @@ describe('AI cost routing and eval helpers', () => {
     expect(body.meta.tier).toBe('demo');
     expect(body.meta.qualityMode).toBe('fast');
     expect(body.meta.estimatedCostUsd).toBe(0);
+  });
+});
+
+describe('Observability telemetry and structured logging', () => {
+  it('validates allowed telemetry events and rejects unknown events or oversized props', () => {
+    const valid = TelemetryPayloadSchema.safeParse({
+      event: 'scan_completed',
+      path: '/',
+      props: { source: 'ai', tier: 'fast', latencyMs: 850, fallbackUsed: false },
+    });
+    expect(valid.success).toBe(true);
+
+    const unknownEvent = TelemetryPayloadSchema.safeParse({
+      event: 'not_a_real_event',
+    });
+    expect(unknownEvent.success).toBe(false);
+
+    const tooManyProps: Record<string, string> = {};
+    for (let i = 0; i < 13; i += 1) {
+      tooManyProps[`k${i}`] = 'v';
+    }
+    const oversized = TelemetryPayloadSchema.safeParse({
+      event: 'sample_loaded',
+      props: tooManyProps,
+    });
+    expect(oversized.success).toBe(false);
+  });
+
+  it('returns 202 for valid POST /api/telemetry and 400 for invalid payload', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const okReq = new Request('http://localhost/api/telemetry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-forwarded-for': '203.0.113.88',
+        },
+        body: JSON.stringify({
+          event: 'sample_loaded',
+          path: '/',
+        }),
+      });
+
+      const okRes = await telemetryPost(okReq);
+      expect(okRes.status).toBe(202);
+      expect(okRes.headers.get('X-RateLimit-Limit')).toBe('60');
+      expect(okRes.headers.get('X-RateLimit-Remaining')).toBe('59');
+      const okBody = (await okRes.json()) as { accepted: boolean };
+      expect(okBody.accepted).toBe(true);
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+
+      const badReq = new Request('http://localhost/api/telemetry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-forwarded-for': '203.0.113.88',
+        },
+        body: JSON.stringify({
+          event: 'bad_event_name',
+        }),
+      });
+      const badRes = await telemetryPost(badReq);
+      expect(badRes.status).toBe(400);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('formats single-line structured JSON logs and strips forbidden secret/PII keys', () => {
+    const sanitized = sanitizeLogProps({
+      email: 'user@example.com',
+      apiKey: 'secret-123',
+      receiptText: 'BLUE BOTTLE COFFEE',
+      imageBase64: 'data:image/png;base64,AAA',
+      totalTokens: 414,
+      source: 'ai',
+    });
+
+    expect(sanitized.email).toBeUndefined();
+    expect(sanitized.apiKey).toBeUndefined();
+    expect(sanitized.receiptText).toBeUndefined();
+    expect(sanitized.imageBase64).toBeUndefined();
+    expect(sanitized.totalTokens).toBe(414);
+    expect(sanitized.source).toBe('ai');
+
+    const logLine = formatStructuredLog('info', 'scan_completed', {
+      route: '/api/telemetry',
+      props: { email: 'hidden@example.com', model: 'gemini-3.5-flash-lite' },
+    });
+    const parsed = JSON.parse(logLine) as {
+      level: string;
+      event: string;
+      props: Record<string, unknown>;
+    };
+    expect(parsed.level).toBe('info');
+    expect(parsed.event).toBe('scan_completed');
+    expect(parsed.props.email).toBeUndefined();
+    expect(parsed.props.model).toBe('gemini-3.5-flash-lite');
+  });
+
+  it('emits structured analyze_completed log without leaking receipt text contents', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const req = new Request('http://localhost/api/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-forwarded-for': '203.0.113.99',
+        },
+        body: JSON.stringify({
+          text: SAMPLE_RECEIPT_TEXT,
+          useDemo: true,
+        }),
+      });
+
+      const res = await analyzePost(req);
+      expect(res.status).toBe(200);
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+
+      const loggedLine = String(infoSpy.mock.calls[0]?.[0] ?? '');
+      const parsed = JSON.parse(loggedLine) as {
+        event: string;
+        status: number;
+        props: { source: string; model: string; totalTokens: number };
+      };
+      expect(parsed.event).toBe('analyze_completed');
+      expect(parsed.status).toBe(200);
+      expect(parsed.props.source).toBe('demo');
+      expect(parsed.props.model).toBe('local-demo-parser');
+      expect(loggedLine).not.toContain('BLUE BOTTLE COFFEE');
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 });

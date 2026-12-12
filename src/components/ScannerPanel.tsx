@@ -13,6 +13,7 @@ import {
   type ExtractionTelemetry,
   type QualityMode,
 } from '@/lib/receipt-constants';
+import { trackProductEvent } from '@/lib/telemetry-client';
 
 export interface ReceiptDraft extends ExtractedReceipt {
   id?: string;
@@ -150,6 +151,7 @@ export function ScannerPanel({
     setInputMode('text');
     setReceiptText(SAMPLE_RECEIPT_TEXT);
     setScanError(null);
+    trackProductEvent('sample_loaded');
   }
 
   function handleClearInputs() {
@@ -212,6 +214,11 @@ export function ScannerPanel({
       };
 
       if (!res.ok || !body.data) {
+        trackProductEvent('scan_failed', {
+          status: res.status,
+          demoMode,
+          qualityMode,
+        });
         setScanError({
           message: `${body.error ?? 'Failed to analyze receipt.'} (HTTP ${res.status})`,
           canRetryDemo: !demoMode,
@@ -219,12 +226,27 @@ export function ScannerPanel({
         return;
       }
 
+      const resolvedSource = body.source ?? (demoMode ? 'demo' : 'ai');
+      trackProductEvent('scan_completed', {
+        source: resolvedSource,
+        tier: body.meta?.tier ?? 'demo',
+        qualityMode,
+        fallbackUsed: Boolean(body.meta?.fallbackUsed),
+        latencyMs: body.meta?.latencyMs ?? 0,
+        totalTokens: body.meta?.totalTokens ?? 0,
+      });
+
       onDraftReady({
         ...body.data,
-        source: body.source ?? (demoMode ? 'demo' : 'ai'),
+        source: resolvedSource,
         meta: body.meta,
       });
     } catch {
+      trackProductEvent('scan_failed', {
+        status: 0,
+        demoMode,
+        qualityMode,
+      });
       setScanError({
         message: 'Network error while reaching /api/analyze.',
         canRetryDemo: !demoMode,

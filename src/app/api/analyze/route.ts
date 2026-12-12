@@ -4,6 +4,7 @@ import {
   analyzeReceiptWithGemini,
   GeminiApiError,
 } from '@/lib/gemini';
+import { logServerEvent } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { AnalyzeRequestSchema } from '@/lib/receipt-schema';
 import { isSupabaseAuthConfigured } from '@/lib/supabase/config';
@@ -57,6 +58,14 @@ export async function POST(request: Request): Promise<NextResponse> {
   };
 
   if (!limit.allowed) {
+    logServerEvent('warn', 'rate_limit_exceeded', {
+      route: '/api/analyze',
+      status: 429,
+      props: {
+        identityType: identity.key.startsWith('user:') ? 'user' : 'guest',
+        limit: identity.maxRequests,
+      },
+    });
     return NextResponse.json(
       {
         error: 'Too many scan requests. Please wait a moment and try again.',
@@ -96,6 +105,19 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   if (parsed.data.useDemo) {
     const result = analyzeReceiptDemo(parsed.data);
+    logServerEvent('info', 'analyze_completed', {
+      route: '/api/analyze',
+      status: 200,
+      props: {
+        source: 'demo',
+        model: result.meta.model,
+        tier: result.meta.tier,
+        qualityMode: result.meta.qualityMode,
+        fallbackUsed: result.meta.fallbackUsed,
+        totalTokens: result.meta.totalTokens,
+        latencyMs: result.meta.latencyMs,
+      },
+    });
     return NextResponse.json(
       { source: 'demo', data: result.data, meta: result.meta },
       { status: 200, headers: rateLimitHeaders },
@@ -104,18 +126,41 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const result = await analyzeReceiptWithGemini(parsed.data);
+    logServerEvent('info', 'analyze_completed', {
+      route: '/api/analyze',
+      status: 200,
+      props: {
+        source: 'ai',
+        model: result.meta.model,
+        tier: result.meta.tier,
+        qualityMode: result.meta.qualityMode,
+        fallbackUsed: result.meta.fallbackUsed,
+        totalTokens: result.meta.totalTokens,
+        latencyMs: result.meta.latencyMs,
+      },
+    });
     return NextResponse.json(
       { source: 'ai', data: result.data, meta: result.meta },
       { status: 200, headers: rateLimitHeaders },
     );
   } catch (error) {
     if (error instanceof GeminiApiError) {
+      logServerEvent('error', 'analyze_failed', {
+        route: '/api/analyze',
+        status: error.status,
+        code: error.code,
+      });
       return NextResponse.json(
         { error: error.message, code: error.code },
         { status: error.status, headers: rateLimitHeaders },
       );
     }
 
+    logServerEvent('error', 'analyze_failed', {
+      route: '/api/analyze',
+      status: 500,
+      code: 'INTERNAL_ERROR',
+    });
     return NextResponse.json(
       { error: 'Unexpected error while analyzing receipt.', code: 'INTERNAL_ERROR' },
       { status: 500, headers: rateLimitHeaders },

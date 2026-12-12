@@ -50,6 +50,7 @@ export const AnalyzeRequestSchema = z
     imageBase64: z.string().trim().max(7_000_000).optional(),
     mimeType: z.enum(ALLOWED_IMAGE_MIME_TYPES).optional(),
     useDemo: z.boolean().optional(),
+    qualityMode: z.enum(['auto', 'fast', 'accurate']).default('auto'),
   })
   .superRefine((val, ctx) => {
     const hasText = Boolean(val.text && val.text.length > 0);

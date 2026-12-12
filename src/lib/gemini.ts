@@ -1,5 +1,13 @@
 import { GoogleGenAI } from '@google/genai';
 import {
+  estimateGeminiCostUsd,
+  getFastModelName,
+  selectModelForRequest,
+  type ExtractionTelemetry,
+  type ModelTier,
+  type QualityMode,
+} from '@/lib/ai-pricing';
+import {
   EXPENSE_CATEGORIES,
   ExtractedReceiptSchema,
   GEMINI_RECEIPT_RESPONSE_SCHEMA,
@@ -32,7 +40,7 @@ export function getGeminiKeyMode(): 'vertex-express' | 'ai-studio' | 'none' {
 }
 
 export function getGeminiModelName(): string {
-  return process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+  return getFastModelName();
 }
 
 function createGeminiClient(): GoogleGenAI {
@@ -119,13 +127,111 @@ export interface AnalyzeReceiptInput {
   text?: string;
   imageBase64?: string;
   mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
+  qualityMode?: QualityMode;
+}
+
+export interface AnalyzeReceiptOutput {
+  data: ExtractedReceipt;
+  meta: ExtractionTelemetry;
+}
+
+function isRetryableModelError(error: unknown): boolean {
+  const errObj = error as { status?: number; code?: string | number; message?: string };
+  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  if (status === 404 || status === 429 || status === 503) {
+    return true;
+  }
+
+  const text = `${String(errObj?.code ?? '')} ${errObj?.message ?? ''}`.toLowerCase();
+  return (
+    text.includes('404') ||
+    text.includes('429') ||
+    text.includes('503') ||
+    text.includes('model_not_found') ||
+    text.includes('rate_limited') ||
+    text.includes('quota') ||
+    text.includes('overloaded') ||
+    text.includes('unavailable')
+  );
+}
+
+type PromptPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
+async function runModelExtraction(
+  ai: GoogleGenAI,
+  model: string,
+  parts: PromptPart[],
+): Promise<{
+  data: ExtractedReceipt;
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}> {
+  const response = await ai.models.generateContent({
+    model,
+    contents: [{ role: 'user', parts }],
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: GEMINI_RECEIPT_RESPONSE_SCHEMA,
+      temperature: 0.1,
+    },
+  });
+
+  const rawText = response.text?.trim();
+  if (!rawText) {
+    throw new GeminiApiError(
+      'EMPTY_AI_RESPONSE',
+      502,
+      'AI returned an empty response. Please try again.',
+    );
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new GeminiApiError(
+      'INVALID_AI_OUTPUT',
+      502,
+      'AI response was not valid JSON. Please try again.',
+    );
+  }
+
+  const validated = ExtractedReceiptSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    throw new GeminiApiError(
+      'INVALID_AI_SCHEMA',
+      502,
+      'AI response did not match the expected receipt schema.',
+    );
+  }
+
+  const usage = response.usageMetadata;
+  const promptTokens = usage?.promptTokenCount ?? 0;
+  const outputTokens = usage?.candidatesTokenCount ?? 0;
+  const totalTokens = usage?.totalTokenCount ?? promptTokens + outputTokens;
+
+  return {
+    data: validated.data,
+    promptTokens,
+    outputTokens,
+    totalTokens,
+  };
 }
 
 export async function analyzeReceiptWithGemini(
   input: AnalyzeReceiptInput,
-): Promise<ExtractedReceipt> {
+): Promise<AnalyzeReceiptOutput> {
   const ai = createGeminiClient();
-  const model = getGeminiModelName();
+  const qualityMode: QualityMode = input.qualityMode ?? 'auto';
+  const hasImage = Boolean(input.imageBase64 && input.mimeType);
+  const selection = selectModelForRequest({
+    qualityMode,
+    hasImage,
+    textLength: input.text?.trim().length ?? 0,
+  });
   const today = new Date().toISOString().slice(0, 10);
 
   const instruction = [
@@ -136,9 +242,7 @@ export async function analyzeReceiptWithGemini(
     'Set confidence to high, medium, or low based on legibility.',
   ].join(' ');
 
-  const parts: Array<
-    { text: string } | { inlineData: { mimeType: string; data: string } }
-  > = [{ text: instruction }];
+  const parts: PromptPart[] = [{ text: instruction }];
 
   if (input.imageBase64 && input.mimeType) {
     parts.push({
@@ -153,47 +257,45 @@ export async function analyzeReceiptWithGemini(
     parts.push({ text: `Receipt text:\n${input.text.trim()}` });
   }
 
+  const startedAt = Date.now();
+  let usedModel = selection.primaryModel;
+  let usedTier: ModelTier = selection.primaryTier;
+  let fallbackUsed = false;
+
   try {
-    const response = await ai.models.generateContent({
-      model,
-      contents: [{ role: 'user', parts }],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: GEMINI_RECEIPT_RESPONSE_SCHEMA,
-        temperature: 0.1,
-      },
-    });
-
-    const rawText = response.text?.trim();
-    if (!rawText) {
-      throw new GeminiApiError(
-        'EMPTY_AI_RESPONSE',
-        502,
-        'AI returned an empty response. Please try again.',
-      );
-    }
-
-    let parsedJson: unknown;
+    let extraction: Awaited<ReturnType<typeof runModelExtraction>>;
     try {
-      parsedJson = JSON.parse(rawText);
-    } catch {
-      throw new GeminiApiError(
-        'INVALID_AI_OUTPUT',
-        502,
-        'AI response was not valid JSON. Please try again.',
-      );
+      extraction = await runModelExtraction(ai, selection.primaryModel, parts);
+    } catch (primaryError) {
+      if (selection.fallbackModel && isRetryableModelError(primaryError)) {
+        usedModel = selection.fallbackModel;
+        usedTier = 'fast';
+        fallbackUsed = true;
+        extraction = await runModelExtraction(ai, selection.fallbackModel, parts);
+      } else {
+        throw primaryError;
+      }
     }
 
-    const validated = ExtractedReceiptSchema.safeParse(parsedJson);
-    if (!validated.success) {
-      throw new GeminiApiError(
-        'INVALID_AI_SCHEMA',
-        502,
-        'AI response did not match the expected receipt schema.',
-      );
-    }
-
-    return validated.data;
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    return {
+      data: extraction.data,
+      meta: {
+        model: usedModel,
+        tier: usedTier,
+        qualityMode,
+        fallbackUsed,
+        promptTokens: extraction.promptTokens,
+        outputTokens: extraction.outputTokens,
+        totalTokens: extraction.totalTokens,
+        estimatedCostUsd: estimateGeminiCostUsd(
+          usedModel,
+          extraction.promptTokens,
+          extraction.outputTokens,
+        ),
+        latencyMs,
+      },
+    };
   } catch (error) {
     throw mapSdkError(error);
   }
@@ -201,7 +303,8 @@ export async function analyzeReceiptWithGemini(
 
 export function analyzeReceiptDemo(
   input: AnalyzeReceiptInput,
-): ExtractedReceipt {
+): AnalyzeReceiptOutput {
+  const startedAt = Date.now();
   const raw = input.text?.trim() ?? '';
   const lines = raw
     .split(/\r?\n/)
@@ -244,7 +347,7 @@ export function analyzeReceiptDemo(
         ? 'Software & Subscriptions'
         : 'Office & Supplies';
 
-  return {
+  const data: ExtractedReceipt = {
     merchant: merchant.slice(0, 80),
     date,
     currency: raw.includes('Rp') || lower.includes('idr') ? 'IDR' : 'USD',
@@ -255,5 +358,20 @@ export function analyzeReceiptDemo(
         : [{ name: 'Demo Receipt Item', qty: 1, price: total }],
     total,
     confidence: raw.length > 0 ? 'medium' : 'high',
+  };
+
+  return {
+    data,
+    meta: {
+      model: 'local-demo-parser',
+      tier: 'demo',
+      qualityMode: input.qualityMode ?? 'auto',
+      fallbackUsed: false,
+      promptTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    },
   };
 }

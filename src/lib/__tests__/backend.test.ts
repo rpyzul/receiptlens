@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyzePost } from '@/app/api/analyze/route';
 import { GET as expensesGet } from '@/app/api/expenses/route';
 import {
+  estimateGeminiCostUsd,
+  evaluateReceiptPrediction,
+  selectModelForRequest,
+} from '@/lib/ai-pricing';
+import {
   getStorageMode,
   JsonFileExpenseStore,
   summarizeByCategory,
@@ -224,5 +229,119 @@ describe('Auth guard on /api/expenses', () => {
         process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevPub;
       }
     }
+  });
+});
+
+describe('AI cost routing and eval helpers', () => {
+  it('routes short text to fast model and image or accurate mode to accurate model with fallback', () => {
+    const autoText = selectModelForRequest({
+      qualityMode: 'auto',
+      hasImage: false,
+      textLength: 120,
+    });
+    expect(autoText.primaryTier).toBe('fast');
+    expect(autoText.primaryModel).toContain('flash-lite');
+    expect(autoText.fallbackModel).toBeNull();
+
+    const autoPhoto = selectModelForRequest({
+      qualityMode: 'auto',
+      hasImage: true,
+    });
+    expect(autoPhoto.primaryTier).toBe('accurate');
+    expect(autoPhoto.primaryModel).toContain('flash');
+    expect(autoPhoto.fallbackModel).toContain('flash-lite');
+
+    const forcedFast = selectModelForRequest({
+      qualityMode: 'fast',
+      hasImage: true,
+    });
+    expect(forcedFast.primaryTier).toBe('fast');
+    expect(forcedFast.fallbackModel).toBeNull();
+  });
+
+  it('estimates USD cost per model tier and returns 0 when tokens are 0', () => {
+    expect(estimateGeminiCostUsd('gemini-3.5-flash-lite', 0, 0)).toBe(0);
+    const liteCost = estimateGeminiCostUsd('gemini-3.5-flash-lite', 1000, 500);
+    const flashCost = estimateGeminiCostUsd('gemini-3.5-flash', 1000, 500);
+    expect(liteCost).toBe(0.0003);
+    expect(flashCost).toBe(0.00155);
+    expect(flashCost).toBeGreaterThan(liteCost);
+  });
+
+  it('evaluates predicted receipts against golden expected fields', () => {
+    const passResult = evaluateReceiptPrediction(
+      {
+        merchantIncludes: 'Blue Bottle',
+        date: '2026-12-10',
+        currency: 'USD',
+        category: 'Meals & Client Meetings',
+        total: 17.95,
+      },
+      {
+        merchant: 'Blue Bottle Coffee',
+        date: '2026-12-10',
+        currency: 'usd',
+        category: 'Meals & Client Meetings',
+        items: [{ name: 'Latte', qty: 1, price: 17.95 }],
+        total: 17.95,
+        confidence: 'high',
+      },
+    );
+    expect(passResult.passed).toBe(true);
+    expect(passResult.matchedFields).toBe(5);
+
+    const failResult = evaluateReceiptPrediction(
+      {
+        merchantIncludes: 'Vercel',
+        date: '2026-11-28',
+        currency: 'USD',
+        category: 'Software & Subscriptions',
+        total: 24.5,
+      },
+      {
+        merchant: 'Unknown Merchant',
+        date: '2026-11-28',
+        currency: 'USD',
+        category: 'Other',
+        items: [{ name: 'Plan', qty: 1, price: 20 }],
+        total: 20,
+        confidence: 'low',
+      },
+    );
+    expect(failResult.passed).toBe(false);
+    expect(failResult.failures.length).toBe(3);
+  });
+
+  it('returns telemetry meta and rate limit headers from /api/analyze Demo Mode', async () => {
+    const req = new Request('http://localhost/api/analyze', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-forwarded-for': '203.0.113.77',
+      },
+      body: JSON.stringify({
+        text: SAMPLE_RECEIPT_TEXT,
+        useDemo: true,
+        qualityMode: 'fast',
+      }),
+    });
+
+    const res = await analyzePost(req);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-RateLimit-Limit')).toBe('10');
+    expect(res.headers.get('X-RateLimit-Remaining')).toBe('9');
+
+    const body = (await res.json()) as {
+      source: string;
+      meta: {
+        tier: string;
+        qualityMode: string;
+        estimatedCostUsd: number;
+      };
+    };
+    expect(body.source).toBe('demo');
+    expect(body.meta.tier).toBe('demo');
+    expect(body.meta.qualityMode).toBe('fast');
+    expect(body.meta.estimatedCostUsd).toBe(0);
   });
 });

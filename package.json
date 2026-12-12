@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:ai": "tsx scripts/test-ai.ts",
+    "eval:ai": "tsx scripts/eval-ai.ts",
     "test:db": "tsx scripts/test-db.ts",
     "test:rls": "tsx scripts/test-rls.ts"
   },

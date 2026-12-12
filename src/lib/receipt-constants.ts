@@ -7,6 +7,8 @@ export const EXPENSE_CATEGORIES = [
   'Other',
 ] as const;
 
+export const QUALITY_MODES = ['auto', 'fast', 'accurate'] as const;
+
 export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/jpeg',
   'image/png',
@@ -17,6 +19,20 @@ export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
 export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
 export type ExpenseSource = 'ai' | 'demo' | 'manual';
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
+export type QualityMode = (typeof QUALITY_MODES)[number];
+export type ModelTier = 'fast' | 'accurate' | 'demo';
+
+export interface ExtractionTelemetry {
+  model: string;
+  tier: ModelTier;
+  qualityMode: QualityMode;
+  fallbackUsed: boolean;
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  latencyMs: number;
+}
 
 export interface ReceiptItem {
   name: string;

@@ -10,11 +10,14 @@ import {
   type ExpenseCategory,
   type ExpenseSource,
   type ExtractedReceipt,
+  type ExtractionTelemetry,
+  type QualityMode,
 } from '@/lib/receipt-constants';
 
 export interface ReceiptDraft extends ExtractedReceipt {
   id?: string;
   source: ExpenseSource;
+  meta?: ExtractionTelemetry;
 }
 
 interface ScannerPanelProps {
@@ -64,6 +67,7 @@ export function ScannerPanel({
     null,
   );
   const [useDemo, setUseDemo] = useState(false);
+  const [qualityMode, setQualityMode] = useState<QualityMode>('auto');
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<{
     message: string;
@@ -186,10 +190,12 @@ export function ScannerPanel({
               mimeType: imageMimeType,
               text: receiptText.trim() || undefined,
               useDemo: demoMode,
+              qualityMode,
             }
           : {
               text: receiptText.trim(),
               useDemo: demoMode,
+              qualityMode,
             };
 
       const res = await fetch('/api/analyze', {
@@ -201,6 +207,7 @@ export function ScannerPanel({
       const body = (await res.json()) as {
         source?: 'ai' | 'demo';
         data?: ExtractedReceipt;
+        meta?: ExtractionTelemetry;
         error?: string;
       };
 
@@ -215,6 +222,7 @@ export function ScannerPanel({
       onDraftReady({
         ...body.data,
         source: body.source ?? (demoMode ? 'demo' : 'ai'),
+        meta: body.meta,
       });
     } catch {
       setScanError({
@@ -478,19 +486,41 @@ export function ScannerPanel({
           </div>
         )}
 
-        <label
-          htmlFor="demo-mode-toggle"
-          className="inline-flex min-h-[44px] items-center gap-2.5 text-sm text-[var(--ink)]"
-        >
-          <input
-            id="demo-mode-toggle"
-            type="checkbox"
-            checked={useDemo}
-            onChange={(e) => setUseDemo(e.target.checked)}
-            className="h-4 w-4 accent-[var(--accent)]"
-          />
-          <span>Use local Demo Mode (skip Gemini API call)</span>
-        </label>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-1">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="quality-mode"
+              className="block text-sm font-medium text-[var(--ink)]"
+            >
+              Extraction model
+            </label>
+            <select
+              id="quality-mode"
+              value={qualityMode}
+              disabled={useDemo || isScanning}
+              onChange={(e) => setQualityMode(e.target.value as QualityMode)}
+              className="min-h-[44px] w-full sm:w-auto rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)] disabled:opacity-60 transition-colors duration-150"
+            >
+              <option value="auto">Auto (Fast text, Accurate photo)</option>
+              <option value="fast">Fast (Low cost)</option>
+              <option value="accurate">Accurate (Higher detail)</option>
+            </select>
+          </div>
+
+          <label
+            htmlFor="demo-mode-toggle"
+            className="inline-flex min-h-[44px] items-center gap-2.5 text-sm text-[var(--ink)]"
+          >
+            <input
+              id="demo-mode-toggle"
+              type="checkbox"
+              checked={useDemo}
+              onChange={(e) => setUseDemo(e.target.checked)}
+              className="h-4 w-4 accent-[var(--accent)]"
+            />
+            <span>Use local Demo Mode (skip Gemini API call)</span>
+          </label>
+        </div>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <button
@@ -567,6 +597,42 @@ export function ScannerPanel({
               {sourceLabel(draft.source)}
             </span>
           </div>
+
+          {draft.meta && (
+            <dl
+              aria-label="Extraction telemetry"
+              className="num-tabular grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-[6px] border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2.5 text-xs"
+            >
+              <div className="min-w-0">
+                <dt className="text-[var(--ink-muted)]">Model</dt>
+                <dd className="break-words font-mono font-medium text-[var(--ink)]">
+                  {draft.meta.model}
+                  {draft.meta.fallbackUsed ? ' (fallback)' : ''}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--ink-muted)]">Tokens</dt>
+                <dd className="font-mono font-medium text-[var(--ink)]">
+                  {draft.meta.totalTokens} ({draft.meta.promptTokens} in /{' '}
+                  {draft.meta.outputTokens} out)
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--ink-muted)]">Est. cost</dt>
+                <dd className="font-mono font-medium text-[var(--ink)]">
+                  {draft.meta.estimatedCostUsd === 0
+                    ? '$0.0000'
+                    : `$${draft.meta.estimatedCostUsd.toFixed(6)}`}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--ink-muted)]">Latency</dt>
+                <dd className="font-mono font-medium text-[var(--ink)]">
+                  {draft.meta.latencyMs} ms
+                </dd>
+              </div>
+            </dl>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="sm:col-span-2 space-y-1.5">

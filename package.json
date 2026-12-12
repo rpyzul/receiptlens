@@ -10,10 +10,12 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:ai": "tsx scripts/test-ai.ts",
-    "test:db": "tsx scripts/test-db.ts"
+    "test:db": "tsx scripts/test-db.ts",
+    "test:rls": "tsx scripts/test-rls.ts"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",
+    "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.120.0",
     "next": "^15.3.0",
     "react": "^19.0.0",

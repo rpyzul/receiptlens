@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyzePost } from '@/app/api/analyze/route';
+import { GET as expensesGet } from '@/app/api/expenses/route';
 import {
   getStorageMode,
   JsonFileExpenseStore,
@@ -186,5 +187,42 @@ describe('Supabase storage helpers', () => {
     expect(normalizeSupabaseUrl('https://demo.supabase.co')).toBe(
       'https://demo.supabase.co',
     );
+  });
+});
+
+describe('Auth guard on /api/expenses', () => {
+  it('returns 401 AUTH_REQUIRED when auth is enabled without a session cookie', async () => {
+    const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const prevPub = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://demo.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test';
+
+    vi.mock('@/lib/supabase/server', () => ({
+      createServerSupabaseClient: async () => ({
+        auth: {
+          getUser: async () => ({ data: { user: null }, error: null }),
+        },
+      }),
+    }));
+
+    try {
+      const res = await expensesGet();
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { code: string };
+      expect(body.code).toBe('AUTH_REQUIRED');
+    } finally {
+      vi.restoreAllMocks();
+      if (prevUrl === undefined) {
+        delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      } else {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+      }
+      if (prevPub === undefined) {
+        delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+      } else {
+        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevPub;
+      }
+    }
   });
 });

@@ -1,18 +1,21 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { AuthCard } from '@/components/AuthCard';
 import { LedgerPanel } from '@/components/LedgerPanel';
 import { ScannerPanel, type ReceiptDraft } from '@/components/ScannerPanel';
 import type {
   CategorySummaryItem,
   ExpenseRecord,
 } from '@/lib/receipt-constants';
+import { createBrowserSupabaseClient } from '@/lib/supabase/browser';
 
 interface HealthInfo {
   status: string;
   geminiConfigured: boolean;
   keyMode: string;
   storage: string;
+  authEnabled?: boolean;
 }
 
 export function ReceiptWorkspace() {
@@ -21,6 +24,10 @@ export function ReceiptWorkspace() {
   const [storageMode, setStorageMode] = useState<'supabase' | 'local-json'>(
     'local-json',
   );
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [summary, setSummary] = useState<CategorySummaryItem[]>([]);
   const [grandTotal, setGrandTotal] = useState(0);
@@ -40,28 +47,19 @@ export function ReceiptWorkspace() {
     }
   }, []);
 
-  const loadHealth = useCallback(async () => {
-    try {
-      const res = await fetch('/api/health');
-      if (!res.ok) {
-        setHealthText('Server check failed');
-        return;
-      }
-      const data = (await res.json()) as HealthInfo;
-      setHealthText(
-        data.geminiConfigured ? 'Live AI ready' : 'Demo Mode ready',
-      );
-      setStorageMode(data.storage === 'supabase' ? 'supabase' : 'local-json');
-    } catch {
-      setHealthText('Server unavailable');
-    }
-  }, []);
-
   const loadExpenses = useCallback(async () => {
     setIsLoadingLedger(true);
     setLedgerError(null);
     try {
       const res = await fetch('/api/expenses');
+      if (res.status === 401) {
+        setUserEmail(null);
+        setExpenses([]);
+        setSummary([]);
+        setGrandTotal(0);
+        return;
+      }
+
       const data = (await res.json()) as {
         expenses?: ExpenseRecord[];
         summary?: CategorySummaryItem[];
@@ -87,9 +85,91 @@ export function ReceiptWorkspace() {
   }, []);
 
   useEffect(() => {
-    void loadHealth();
-    void loadExpenses();
-  }, [loadHealth, loadExpenses]);
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    async function initWorkspace() {
+      let serverAuthEnabled = false;
+
+      try {
+        const res = await fetch('/api/health');
+        if (res.ok && active) {
+          const data = (await res.json()) as HealthInfo;
+          setHealthText(
+            data.geminiConfigured ? 'Live AI ready' : 'Demo Mode ready',
+          );
+          setStorageMode(
+            data.storage === 'supabase' ? 'supabase' : 'local-json',
+          );
+          serverAuthEnabled = Boolean(data.authEnabled);
+          setAuthEnabled(serverAuthEnabled);
+        } else if (active) {
+          setHealthText('Server check failed');
+        }
+      } catch {
+        if (active) {
+          setHealthText('Server unavailable');
+        }
+      }
+
+      if (!active) return;
+
+      if (!serverAuthEnabled) {
+        setIsCheckingAuth(false);
+        await loadExpenses();
+        return;
+      }
+
+      try {
+        const supabase = createBrowserSupabaseClient();
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+
+        if (!active) return;
+
+        if (user?.email) {
+          setUserEmail(user.email);
+          setIsCheckingAuth(false);
+          await loadExpenses();
+        } else {
+          setUserEmail(null);
+          setIsCheckingAuth(false);
+          setIsLoadingLedger(false);
+        }
+
+        const {
+          data: { subscription },
+        } = supabase.auth.onAuthStateChange((_event, session) => {
+          if (!active) return;
+          const nextEmail = session?.user?.email ?? null;
+          setUserEmail(nextEmail);
+          if (nextEmail) {
+            void loadExpenses();
+          } else {
+            setExpenses([]);
+            setSummary([]);
+            setGrandTotal(0);
+            setIsLoadingLedger(false);
+            setDraft((prev) => (prev?.id ? null : prev));
+          }
+        });
+        unsubscribe = () => subscription.unsubscribe();
+      } catch {
+        if (active) {
+          setIsCheckingAuth(false);
+          setIsLoadingLedger(false);
+        }
+      }
+    }
+
+    void initWorkspace();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [loadExpenses]);
 
   function toggleTheme() {
     const next = theme === 'light' ? 'dark' : 'light';
@@ -98,11 +178,43 @@ export function ReceiptWorkspace() {
     try {
       localStorage.setItem('receiptlens-theme', next);
     } catch {
-      // Ignore storage errors in restricted environments
+      // Storage may be blocked in restricted contexts
+    }
+  }
+
+  function focusSignInInput() {
+    const emailInput = document.getElementById('auth-email');
+    if (emailInput instanceof HTMLElement) {
+      emailInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      emailInput.focus();
+    }
+  }
+
+  async function handleSignOut() {
+    setStatusMessage(null);
+    try {
+      const supabase = createBrowserSupabaseClient();
+      await supabase.auth.signOut();
+      setUserEmail(null);
+      setExpenses([]);
+      setSummary([]);
+      setGrandTotal(0);
+      setDraft((prev) => (prev?.id ? null : prev));
+      setStatusMessage('Signed out.');
+    } catch {
+      setLedgerError('Could not sign out cleanly.');
     }
   }
 
   async function handleSaveDraft(submitted: ReceiptDraft) {
+    if (authEnabled && !userEmail) {
+      setSaveError(
+        'Sign in on the right to save this receipt to your private ledger. Your extracted draft is preserved.',
+      );
+      focusSignInInput();
+      return;
+    }
+
     setIsSaving(true);
     setSaveError(null);
     setStatusMessage(null);
@@ -131,6 +243,15 @@ export function ReceiptWorkspace() {
 
       const body = (await res.json()) as { error?: string };
 
+      if (res.status === 401) {
+        setUserEmail(null);
+        setSaveError(
+          'Sign in on the right to save this receipt to your private ledger. Your extracted draft is preserved.',
+        );
+        focusSignInInput();
+        return;
+      }
+
       if (!res.ok) {
         setSaveError(
           `${body.error ?? 'Could not save expense.'} (HTTP ${res.status})`,
@@ -155,6 +276,12 @@ export function ReceiptWorkspace() {
     setStatusMessage(null);
     try {
       const res = await fetch(`/api/expenses/${id}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        setUserEmail(null);
+        setStatusMessage('Session expired. Sign in again to manage your ledger.');
+        return;
+      }
+
       if (!res.ok) {
         setLedgerError(`Failed to delete expense (HTTP ${res.status}).`);
         return;
@@ -190,6 +317,8 @@ export function ReceiptWorkspace() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  const showAuthGate = authEnabled && !isCheckingAuth && !userEmail;
+
   return (
     <div className="min-h-screen flex flex-col">
       <a href="#main-content" className="skip-link">
@@ -210,14 +339,41 @@ export function ReceiptWorkspace() {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-pressed={theme === 'dark'}
-            className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface-muted)] px-3.5 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--border)] transition-colors duration-150"
-          >
-            {theme === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            {authEnabled && !isCheckingAuth && userEmail && (
+              <>
+                <span className="text-xs sm:text-sm text-[var(--ink-muted)] break-all">
+                  {userEmail}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3.5 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)] transition-colors duration-150"
+                >
+                  Sign out
+                </button>
+              </>
+            )}
+
+            {showAuthGate && (
+              <button
+                type="button"
+                onClick={focusSignInInput}
+                className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3.5 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)] transition-colors duration-150"
+              >
+                Sign in
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-pressed={theme === 'dark'}
+              className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface-muted)] px-3.5 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--border)] transition-colors duration-150"
+            >
+              {theme === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -260,25 +416,38 @@ export function ReceiptWorkspace() {
             }}
           />
 
-          <LedgerPanel
-            expenses={expenses}
-            summary={summary}
-            grandTotal={grandTotal}
-            isLoading={isLoadingLedger}
-            loadError={ledgerError}
-            deletingId={deletingId}
-            onRetryLoad={() => void loadExpenses()}
-            onEditExpense={handleEditExpense}
-            onDeleteExpense={handleDeleteExpense}
-          />
+          {showAuthGate ? (
+            <AuthCard
+              onAuthenticated={(email) => {
+                setUserEmail(email);
+                setSaveError(null);
+                setStatusMessage(`Signed in as ${email}.`);
+                void loadExpenses();
+              }}
+            />
+          ) : (
+            <LedgerPanel
+              expenses={expenses}
+              summary={summary}
+              grandTotal={grandTotal}
+              isLoading={isCheckingAuth || isLoadingLedger}
+              loadError={ledgerError}
+              deletingId={deletingId}
+              onRetryLoad={() => void loadExpenses()}
+              onEditExpense={handleEditExpense}
+              onDeleteExpense={handleDeleteExpense}
+            />
+          )}
         </div>
       </main>
 
       <footer className="border-t border-[var(--border)] bg-[var(--surface)]">
         <div className="mx-auto w-full max-w-[740px] lg:max-w-[1200px] px-4 sm:px-6 lg:px-8 py-4 text-xs sm:text-sm text-[var(--ink-muted)]">
-          {storageMode === 'supabase'
-            ? 'ReceiptLens stores ledger records in Supabase PostgreSQL and keeps API keys on the server.'
-            : 'ReceiptLens stores ledger records locally in data/expenses.json and keeps API keys on the server.'}
+          {authEnabled
+            ? 'ReceiptLens stores private per-user ledgers in Supabase PostgreSQL with Row Level Security and keeps server secrets off the browser.'
+            : storageMode === 'supabase'
+              ? 'ReceiptLens stores ledger records in Supabase PostgreSQL and keeps API keys on the server.'
+              : 'ReceiptLens stores ledger records locally in data/expenses.json and keeps API keys on the server.'}
         </div>
       </footer>
     </div>

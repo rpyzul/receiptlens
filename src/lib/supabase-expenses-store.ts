@@ -6,6 +6,9 @@ import {
   type ExpenseRecord,
   type UpdateExpenseInput,
 } from '@/lib/receipt-schema';
+import { normalizeSupabaseUrl } from '@/lib/supabase/config';
+
+export { normalizeSupabaseUrl };
 
 export interface SupabaseExpenseRow {
   id: string;
@@ -19,16 +22,6 @@ export interface SupabaseExpenseRow {
   source: string;
   created_at: string;
   updated_at: string;
-}
-
-export function normalizeSupabaseUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  try {
-    return new URL(trimmed).origin;
-  } catch {
-    return trimmed.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-  }
 }
 
 function getSupabaseCredentials(): { url: string; secretKey: string } | null {
@@ -67,6 +60,12 @@ export function mapRowToExpenseRecord(row: SupabaseExpenseRow): ExpenseRecord {
 
 export class SupabaseExpenseStore implements ExpenseRepository {
   private client: SupabaseClient | null = null;
+  private readonly userId?: string;
+
+  constructor(options?: { client?: SupabaseClient; userId?: string }) {
+    this.client = options?.client ?? null;
+    this.userId = options?.userId;
+  }
 
   private getClient(): SupabaseClient {
     if (this.client) {
@@ -126,6 +125,7 @@ export class SupabaseExpenseStore implements ExpenseRepository {
         total: input.total,
         confidence: input.confidence,
         source: input.source,
+        ...(this.userId ? { user_id: this.userId } : {}),
       })
       .select('*')
       .single();

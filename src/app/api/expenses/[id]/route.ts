@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { expenseStore } from '@/lib/expenses-store';
 import { UpdateExpenseSchema } from '@/lib/receipt-schema';
+import { resolveExpenseStoreForRequest } from '@/lib/request-expense-store';
 
 type RouteContext = {
   params: Promise<{ id: string }>;
@@ -10,6 +10,22 @@ export async function PATCH(
   request: Request,
   context: RouteContext,
 ): Promise<NextResponse> {
+  let resolved;
+  try {
+    resolved = await resolveExpenseStoreForRequest();
+    if (resolved.unauthorized) {
+      return NextResponse.json(
+        { error: 'Sign in to update your expenses.', code: 'AUTH_REQUIRED' },
+        { status: 401 },
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
+      { status: 500 },
+    );
+  }
+
   const { id } = await context.params;
 
   let body: unknown;
@@ -35,7 +51,7 @@ export async function PATCH(
   }
 
   try {
-    const expense = await expenseStore.update(id, parsed.data);
+    const expense = await resolved.store.update(id, parsed.data);
     if (!expense) {
       return NextResponse.json(
         { error: 'Expense record not found.', code: 'NOT_FOUND' },
@@ -56,10 +72,26 @@ export async function DELETE(
   _request: Request,
   context: RouteContext,
 ): Promise<NextResponse> {
+  let resolved;
+  try {
+    resolved = await resolveExpenseStoreForRequest();
+    if (resolved.unauthorized) {
+      return NextResponse.json(
+        { error: 'Sign in to delete your expenses.', code: 'AUTH_REQUIRED' },
+        { status: 401 },
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
+      { status: 500 },
+    );
+  }
+
   const { id } = await context.params;
 
   try {
-    const deleted = await expenseStore.remove(id);
+    const deleted = await resolved.store.remove(id);
     if (!deleted) {
       return NextResponse.json(
         { error: 'Expense record not found.', code: 'NOT_FOUND' },

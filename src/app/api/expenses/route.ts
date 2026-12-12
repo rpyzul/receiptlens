@@ -1,10 +1,19 @@
 import { NextResponse } from 'next/server';
-import { expenseStore, summarizeByCategory } from '@/lib/expenses-store';
+import { summarizeByCategory } from '@/lib/expenses-store';
 import { CreateExpenseSchema } from '@/lib/receipt-schema';
+import { resolveExpenseStoreForRequest } from '@/lib/request-expense-store';
 
 export async function GET(): Promise<NextResponse> {
   try {
-    const expenses = await expenseStore.list();
+    const resolved = await resolveExpenseStoreForRequest();
+    if (resolved.unauthorized) {
+      return NextResponse.json(
+        { error: 'Sign in to access your private ledger.', code: 'AUTH_REQUIRED' },
+        { status: 401 },
+      );
+    }
+
+    const expenses = await resolved.store.list();
     const { summary, grandTotal } = summarizeByCategory(expenses);
     return NextResponse.json({ expenses, summary, grandTotal }, { status: 200 });
   } catch {
@@ -16,6 +25,22 @@ export async function GET(): Promise<NextResponse> {
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
+  let resolved;
+  try {
+    resolved = await resolveExpenseStoreForRequest();
+    if (resolved.unauthorized) {
+      return NextResponse.json(
+        { error: 'Sign in to save expenses to your private ledger.', code: 'AUTH_REQUIRED' },
+        { status: 401 },
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: 'Failed to verify session.', code: 'AUTH_CHECK_ERROR' },
+      { status: 500 },
+    );
+  }
+
   let body: unknown;
   try {
     body = await request.json();
@@ -39,7 +64,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   try {
-    const expense = await expenseStore.create(parsed.data);
+    const expense = await resolved.store.create(parsed.data);
     return NextResponse.json({ expense }, { status: 201 });
   } catch {
     return NextResponse.json(

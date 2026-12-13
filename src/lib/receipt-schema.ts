@@ -119,8 +119,16 @@ export const GEMINI_RECEIPT_RESPONSE_SCHEMA: Schema = {
         type: Type.OBJECT,
         properties: {
           name: { type: Type.STRING },
-          qty: { type: Type.NUMBER },
-          price: { type: Type.NUMBER },
+          qty: {
+            type: Type.NUMBER,
+            description:
+              'Quantity purchased for this line item (positive number, default 1).',
+          },
+          price: {
+            type: Type.NUMBER,
+            description:
+              'Unit price for a single item (if the receipt prints a line total for qty > 1, divide by qty so qty * price equals the line total).',
+          },
         },
         required: ['name', 'qty', 'price'],
       },

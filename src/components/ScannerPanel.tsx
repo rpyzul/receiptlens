@@ -13,6 +13,12 @@ import {
   type ExtractionTelemetry,
   type QualityMode,
 } from '@/lib/receipt-constants';
+import {
+  calculateItemsSubtotal,
+  calculateLineTotal,
+  calculateTotalAdjustment,
+  recalculateTotalOnItemsChange,
+} from '@/lib/receipt-math';
 import { trackProductEvent } from '@/lib/telemetry-client';
 
 export interface ReceiptDraft extends ExtractedReceipt {
@@ -279,14 +285,38 @@ export function ScannerPanel({
       }
       const parsed = Number(rawValue);
       if (field === 'qty') {
-        return { ...item, qty: Number.isFinite(parsed) && parsed > 0 ? parsed : 1 };
+        return {
+          ...item,
+          qty:
+            rawValue.trim() === ''
+              ? 0
+              : Number.isFinite(parsed) && parsed >= 0
+                ? parsed
+                : 0,
+        };
       }
       return {
         ...item,
-        price: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
+        price:
+          rawValue.trim() === ''
+            ? 0
+            : Number.isFinite(parsed) && parsed >= 0
+              ? parsed
+              : 0,
       };
     });
-    onDraftChange({ ...draft, items: nextItems });
+
+    if (field === 'name') {
+      onDraftChange({ ...draft, items: nextItems });
+      return;
+    }
+
+    const nextTotal = recalculateTotalOnItemsChange({
+      prevItems: draft.items,
+      nextItems,
+      prevTotal: draft.total,
+    });
+    onDraftChange({ ...draft, items: nextItems, total: nextTotal });
   }
 
   function addItemRow() {
@@ -299,16 +329,25 @@ export function ScannerPanel({
 
   function removeItemRow(index: number) {
     if (!draft) return;
+    setDraftValidationError(null);
+    const nextItems = draft.items.filter((_, idx) => idx !== index);
+    const nextTotal = recalculateTotalOnItemsChange({
+      prevItems: draft.items,
+      nextItems,
+      prevTotal: draft.total,
+    });
     onDraftChange({
       ...draft,
-      items: draft.items.filter((_, idx) => idx !== index),
+      items: nextItems,
+      total: nextTotal,
     });
   }
 
   function sumItemsIntoTotal() {
     if (!draft) return;
-    const sum = draft.items.reduce((acc, item) => acc + item.price, 0);
-    onDraftChange({ ...draft, total: Number(sum.toFixed(2)) });
+    setDraftValidationError(null);
+    const sum = calculateItemsSubtotal(draft.items);
+    onDraftChange({ ...draft, total: sum });
   }
 
   async function handleDraftSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -335,6 +374,11 @@ export function ScannerPanel({
       return;
     }
 
+    if (draft.items.some((item) => item.name.trim().length > 0 && item.qty <= 0)) {
+      setDraftValidationError('Each item quantity must be at least 1.');
+      return;
+    }
+
     const cleanedItems = draft.items
       .filter((item) => item.name.trim().length > 0)
       .map((item) => ({
@@ -350,6 +394,11 @@ export function ScannerPanel({
       items: cleanedItems,
     });
   }
+
+  const itemsSubtotal = draft ? calculateItemsSubtotal(draft.items) : 0;
+  const totalAdjustment = draft
+    ? calculateTotalAdjustment(draft.total, draft.items)
+    : 0;
 
   const inputBaseClass =
     'w-full min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)] transition-colors duration-150';
@@ -776,7 +825,7 @@ export function ScannerPanel({
                   onClick={sumItemsIntoTotal}
                   className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)] transition-colors duration-150"
                 >
-                  Sum items into total
+                  Match items subtotal
                 </button>
               </div>
             </div>
@@ -790,9 +839,9 @@ export function ScannerPanel({
                 {draft.items.map((item, idx) => (
                   <div
                     key={`item-${idx}`}
-                    className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_80px_110px_auto] gap-2 items-end rounded-[6px] border border-[var(--border)] bg-[var(--surface-muted)] p-2.5"
+                    className="grid grid-cols-2 sm:grid-cols-[minmax(0,1fr)_72px_105px_96px_auto] gap-2 items-end rounded-[6px] border border-[var(--border)] bg-[var(--surface-muted)] p-2.5"
                   >
-                    <div className="space-y-1">
+                    <div className="col-span-2 sm:col-span-1 space-y-1">
                       <label
                         htmlFor={`item-name-${idx}`}
                         className="block text-xs font-medium text-[var(--ink-muted)]"
@@ -821,7 +870,7 @@ export function ScannerPanel({
                         type="number"
                         min={1}
                         step={1}
-                        value={item.qty}
+                        value={item.qty === 0 ? '' : item.qty}
                         onChange={(e) => updateItem(idx, 'qty', e.target.value)}
                         className={`${inputBaseClass} num-tabular`}
                       />
@@ -832,7 +881,7 @@ export function ScannerPanel({
                         htmlFor={`item-price-${idx}`}
                         className="block text-xs font-medium text-[var(--ink-muted)]"
                       >
-                        Price
+                        Unit price
                       </label>
                       <input
                         id={`item-price-${idx}`}
@@ -847,11 +896,20 @@ export function ScannerPanel({
                       />
                     </div>
 
+                    <div className="space-y-1">
+                      <span className="block text-xs font-medium text-[var(--ink-muted)]">
+                        Line total
+                      </span>
+                      <p className="min-h-[44px] flex items-center num-tabular text-sm font-semibold text-[var(--ink)]">
+                        {draft.currency || 'USD'} {calculateLineTotal(item).toFixed(2)}
+                      </p>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => removeItemRow(idx)}
                       aria-label={`Remove item ${item.name || idx + 1}`}
-                      className="min-h-[44px] rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--danger-bg)] hover:text-[var(--danger-ink)] transition-colors duration-150"
+                      className="min-h-[44px] justify-self-end sm:justify-self-auto rounded-[6px] border border-[var(--border-control)] bg-[var(--surface)] px-3 py-2 text-xs sm:text-sm font-medium text-[var(--ink)] hover:bg-[var(--danger-bg)] hover:text-[var(--danger-ink)] transition-colors duration-150"
                     >
                       Remove
                     </button>
@@ -861,7 +919,28 @@ export function ScannerPanel({
             )}
           </div>
 
-          <div className="ledger-rule-top pt-4 flex flex-wrap items-end justify-between gap-4">
+          <div className="ledger-rule-top pt-4 space-y-3">
+            <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-muted)] px-3.5 py-2.5 text-sm space-y-1 num-tabular">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--ink-muted)]">Items subtotal</span>
+                <span className="font-medium text-[var(--ink)]">
+                  {draft.currency || 'USD'} {itemsSubtotal.toFixed(2)}
+                </span>
+              </div>
+              {Math.abs(totalAdjustment) >= 0.01 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--ink-muted)]">
+                    Tax / fees / discount
+                  </span>
+                  <span className="font-medium text-[var(--ink)]">
+                    {totalAdjustment > 0 ? '+' : '-'}
+                    {draft.currency || 'USD'} {Math.abs(totalAdjustment).toFixed(2)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-4">
             <div className="space-y-1.5 w-full sm:w-48">
               <label
                 htmlFor="draft-total"
@@ -892,6 +971,7 @@ export function ScannerPanel({
               <p className="num-tabular text-2xl font-semibold text-[var(--ink)]">
                 {draft.currency || 'USD'} {Number(draft.total || 0).toFixed(2)}
               </p>
+            </div>
             </div>
           </div>
 

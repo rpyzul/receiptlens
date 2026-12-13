@@ -8,6 +8,10 @@ import {
   type QualityMode,
 } from '@/lib/ai-pricing';
 import {
+  calculateItemsSubtotal,
+  roundCurrency,
+} from '@/lib/receipt-math';
+import {
   EXPENSE_CATEGORIES,
   ExtractedReceiptSchema,
   GEMINI_RECEIPT_RESPONSE_SCHEMA,
@@ -239,6 +243,7 @@ export async function analyzeReceiptWithGemini(
     `Use one of these exact categories: ${EXPENSE_CATEGORIES.join(', ')}.`,
     `Format date strictly as YYYY-MM-DD (if missing or unclear, use ${today}).`,
     'Use a 3-letter uppercase ISO currency code (e.g. USD, IDR, EUR).',
+    'For each item, price must be the unit price for 1 item so that qty * price equals the line subtotal.',
     'Set confidence to high, medium, or low based on legibility.',
   ].join(' ');
 
@@ -323,20 +328,25 @@ export function analyzeReceiptDemo(
     if (/^(subtotal|tax|total|paid|date)/i.test(line)) continue;
     const itemMatch = line.match(/^(?:(\d+)\s*x\s+)?(.+?)\s+\$?(\d+(?:\.\d{1,2})?)$/i);
     if (itemMatch) {
+      const qty = itemMatch[1] ? Number(itemMatch[1]) : 1;
+      const rawAmount = Number(itemMatch[3]);
+      const unitPrice = qty > 1 ? roundCurrency(rawAmount / qty) : rawAmount;
       items.push({
-        qty: itemMatch[1] ? Number(itemMatch[1]) : 1,
+        qty,
         name: itemMatch[2].trim(),
-        price: Number(itemMatch[3]),
+        price: unitPrice,
       });
     }
   }
 
   const totalLine = lines.find((line) => /\btotal\b/i.test(line) && !/\bsubtotal\b/i.test(line));
   const totalMatch = totalLine?.match(/(\d+(?:\.\d{1,2})?)/);
-  const summedItems = items.reduce((sum, item) => sum + item.price, 0);
+  const summedItems = calculateItemsSubtotal(items);
   const total = totalMatch
     ? Number(totalMatch[1])
-    : Number((summedItems > 0 ? summedItems : 12.5).toFixed(2));
+    : summedItems > 0
+      ? summedItems
+      : 12.5;
 
   const lower = raw.toLowerCase();
   const category = lower.includes('coffee') || lower.includes('latte')

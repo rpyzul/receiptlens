@@ -5,10 +5,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyzePost } from '@/app/api/analyze/route';
 import { GET as expensesGet } from '@/app/api/expenses/route';
 import { POST as telemetryPost } from '@/app/api/telemetry/route';
+import { analyzeReceiptDemo } from '@/lib/gemini';
 import {
   formatStructuredLog,
   sanitizeLogProps,
 } from '@/lib/logger';
+import {
+  calculateItemsSubtotal,
+  calculateLineTotal,
+  recalculateTotalOnItemsChange,
+} from '@/lib/receipt-math';
 import { TelemetryPayloadSchema } from '@/lib/telemetry-schema';
 import {
   estimateGeminiCostUsd,
@@ -482,5 +488,72 @@ describe('Observability telemetry and structured logging', () => {
     } finally {
       infoSpy.mockRestore();
     }
+  });
+});
+
+describe('Receipt line-item math and Demo unit-price parsing', () => {
+  it('multiplies qty * price accurately with 2-decimal rounding', () => {
+    expect(calculateLineTotal({ qty: 3, price: 6.5 })).toBe(19.5);
+    expect(
+      calculateItemsSubtotal([
+        { qty: 2, price: 6.5 },
+        { qty: 1, price: 5.25 },
+        { qty: 1, price: 4.75 },
+      ]),
+    ).toBe(23);
+  });
+
+  it('recalculates grand total when qty, price, or removed items change while preserving tax adjustment', () => {
+    const prevItems = [
+      { qty: 1, price: 6.5 },
+      { qty: 1, price: 5.25 },
+      { qty: 1, price: 4.75 },
+    ];
+    const increasedQtyItems = [
+      { qty: 2, price: 6.5 },
+      { qty: 1, price: 5.25 },
+      { qty: 1, price: 4.75 },
+    ];
+
+    expect(
+      recalculateTotalOnItemsChange({
+        prevItems,
+        nextItems: increasedQtyItems,
+        prevTotal: 17.95,
+      }),
+    ).toBe(24.45);
+
+    expect(
+      recalculateTotalOnItemsChange({
+        prevItems: increasedQtyItems,
+        nextItems: increasedQtyItems.slice(1),
+        prevTotal: 24.45,
+      }),
+    ).toBe(11.45);
+
+    expect(
+      recalculateTotalOnItemsChange({
+        prevItems,
+        nextItems: [],
+        prevTotal: 17.95,
+      }),
+    ).toBe(0);
+  });
+
+  it('parses multi-quantity Demo lines into unit prices so qty * price matches line subtotal', () => {
+    const result = analyzeReceiptDemo({
+      text: `STAPLES OFFICE SUPPLY
+2026-12-05
+2x A4 Copy Paper Ream    $15.00
+1x Mouse Pad             $12.00`,
+    });
+
+    expect(result.data.items[0]).toEqual({
+      name: 'A4 Copy Paper Ream',
+      qty: 2,
+      price: 7.5,
+    });
+    expect(calculateItemsSubtotal(result.data.items)).toBe(27);
+    expect(result.data.total).toBe(27);
   });
 });
